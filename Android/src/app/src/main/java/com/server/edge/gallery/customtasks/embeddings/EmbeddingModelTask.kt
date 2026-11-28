@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.BackendType
 import com.google.ai.edge.litertlm.EmbeddingEngine
 import com.google.ai.edge.litertlm.EmbeddingEngineConfig
 import com.google.ai.edge.litertlm.ModelInfo
@@ -41,6 +42,75 @@ import kotlinx.coroutines.sync.withLock
 
 private const val TAG = "EmbeddingModelTask"
 
+private data class EmbeddingModelCandidate(
+  val file: File,
+  val inputLengths: List<Int>,
+  val backends: List<BackendType>,
+  val socName: String?,
+)
+
+private fun discoverEmbeddingModelCandidates(directory: File): List<EmbeddingModelCandidate> {
+  val modelFiles =
+    directory.listFiles { file ->
+      file.isFile && file.extension.equals("litertlm", ignoreCase = true)
+    }.orEmpty().sortedBy { it.name }
+
+  return modelFiles.mapNotNull { modelFile ->
+    try {
+      ModelInfo.from(modelFile.absolutePath).use { modelInfo ->
+        val embeddingInfo = modelInfo as? ModelInfo.Embedding
+        if (embeddingInfo == null) {
+          Log.d(TAG, "Ignoring non-embedding LiteRT-LM file: @@{modelFile.absolutePath}")
+          null
+        } else {
+          val inputLengths = embeddingInfo.signatureSelection()?.toList()?.sorted().orEmpty()
+          val backends = modelInfo.supportedBackends(Modality.TEXT)
+          val socName = modelInfo.socName(Modality.TEXT)
+
+          if (inputLengths.isEmpty() || backends.isEmpty()) {
+            Log.w(
+              TAG,
+              "Ignoring @@{modelFile.name}: missing embedding input lengths or supported text backends.",
+            )
+            null
+          } else {
+            Log.i(
+              TAG,
+              "Found embedding model @@{modelFile.absolutePath}: input lengths=$inputLengths, " +
+                "text backends=$backends, NPU SoC=$socName",
+            )
+            EmbeddingModelCandidate(
+              file = modelFile,
+              inputLengths = inputLengths,
+              backends = backends,
+              socName = socName,
+            )
+          }
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Unable to read LiteRT-LM metadata from @@{modelFile.absolutePath}", e)
+      null
+    }
+  }.sortedBy { candidate ->
+    // ModelInfo returns each file's backend list in its declared priority order.
+    when (candidate.backends.firstOrNull()) {
+      BackendType.NPU -> 0
+      BackendType.GPU -> 1
+      BackendType.CPU -> 2
+      null -> 3
+    }
+  }
+}
+
+private fun createBackend(type: BackendType, context: Context): Backend =
+  when (type) {
+    BackendType.CPU -> Backend.CPU()
+    BackendType.GPU -> Backend.GPU()
+    BackendType.NPU ->
+      Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
+  }
+
 object EmbeddingModelRuntime {
   const val MODEL_ID = "embeddinggemma-2-740m"
 
@@ -54,16 +124,14 @@ object EmbeddingModelRuntime {
 class EmbeddingModelTask @Inject constructor(
   @ApplicationContext context: Context,
 ) : CustomTask {
-  private val modelFileName = "embeddinggemma-2-740m_Qualcomm_SM8750.litertlm"
-  private val modelFilePath =
-    File(context.getExternalFilesDir(null) ?: context.filesDir, modelFileName).absolutePath
+  private val modelDirectory = context.getExternalFilesDir(null) ?: context.filesDir
   private val embeddingModel =
     Model(
       name = EmbeddingModelRuntime.MODEL_ID,
       displayName = "EmbeddingGemma 2 740M",
-      info = "On-device text embedding model using the Qualcomm NPU. Place the model file in the app's external files directory: $modelFilePath.",
-      localModelFilePathOverride = modelFilePath,
-      downloadFileName = modelFileName,
+      info = "On-device text embedding model. Place one or more EmbeddingGemma .litertlm variants in the app's external files directory: $modelDirectory. The app selects a compatible backend from each model's metadata.",
+      localFileRelativeDirPathOverride = ".",
+      downloadFileName = "embeddinggemma-2-740m.litertlm",
       sizeInBytes = 543522816L,
       showBenchmarkButton = false,
       showRunAgainButton = false,
@@ -89,44 +157,72 @@ class EmbeddingModelTask @Inject constructor(
     coroutineScope.launch(Dispatchers.IO) {
       try {
         EmbeddingModelRuntime.mutex.withLock {
-          val modelFile = java.io.File(model.getPath(context))
-          check(modelFile.isFile) { "Embedding model file not found: ${modelFile.absolutePath}" }
+          val candidates = discoverEmbeddingModelCandidates(modelDirectory)
+          check(candidates.isNotEmpty()) {
+            val files =
+              modelDirectory.listFiles { file ->
+                file.isFile && file.extension.equals("litertlm", ignoreCase = true)
+              }.orEmpty().joinToString { it.name }
+            "No valid text embedding .litertlm model was found in ${modelDirectory.absolutePath}. " +
+              "LiteRT-LM files found: ${files.ifEmpty { "none" }}."
+          }
 
-          val maxInputLength =
-            ModelInfo.from(modelFile.absolutePath).use { modelInfo ->
-              check(modelInfo is ModelInfo.Embedding) {
-                "The selected file is not a LiteRT-LM embedding model."
+          var loaded = false
+          var lastError: Exception? = null
+
+          for (candidate in candidates) {
+            for (backendType in candidate.backends) {
+              val initializedEngine =
+                EmbeddingEngine(
+                  EmbeddingEngineConfig(
+                    modelPath = candidate.file.absolutePath,
+                    backend = createBackend(backendType, context),
+                    cacheDir = context.cacheDir.absolutePath,
+                    maxInputLength = candidate.inputLengths.max(),
+                  )
+                )
+
+              try {
+                Log.i(
+                  TAG,
+                  "Initializing ${candidate.file.name} with backend=$backendType, " +
+                    "maxInputLength=${candidate.inputLengths.max()}",
+                )
+                initializedEngine.initialize()
+
+                model.instance = initializedEngine
+                EmbeddingModelRuntime.engine = initializedEngine
+                Log.i(
+                  TAG,
+                  "Loaded ${model.name} from ${candidate.file.absolutePath} using $backendType",
+                )
+                loaded = true
+                break
+              } catch (e: Exception) {
+                runCatching { initializedEngine.close() }
+                lastError = e
+                Log.e(
+                  TAG,
+                  "Failed to initialize ${candidate.file.name} with $backendType; " +
+                    "trying the next supported backend or model variant.",
+                  e,
+                )
               }
-              val supportedLengths = modelInfo.signatureSelection()?.sorted().orEmpty()
-              Log.i(
-                TAG,
-                "Model metadata: supported text input lengths=" + supportedLengths +
-                  ", maximum context=" + modelInfo.maxContextTokens() +
-                  ", text backends=" + modelInfo.supportedBackends(Modality.TEXT) +
-                  ", NPU SoC=" + modelInfo.socName(Modality.TEXT),
-              )
-              supportedLengths.maxOrNull()
-                ?: error("The embedding model does not declare any supported text input lengths.")
             }
+            if (loaded) break
+          }
 
-          val initializedEngine =
-            EmbeddingEngine(
-              EmbeddingEngineConfig(
-                modelPath = modelFile.absolutePath,
-                backend = Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir),
-                cacheDir = context.cacheDir.absolutePath,
-                maxInputLength = maxInputLength,
-              )
+          if (!loaded) {
+            throw IllegalStateException(
+              "All compatible embedding model variants and their declared backends failed to initialize.",
+              lastError,
             )
-          initializedEngine.initialize()
-
-          model.instance = initializedEngine
-          EmbeddingModelRuntime.engine = initializedEngine
+          }
         }
-        Log.i(TAG, "Loaded ${model.name} with EmbeddingEngine")
         onDone("")
       } catch (e: Exception) {
         model.instance = null
+        EmbeddingModelRuntime.engine = null
         Log.e(TAG, "Failed to initialize ${model.name}", e)
         onDone(e.message ?: "Failed to initialize embedding model")
       }
