@@ -1,6 +1,7 @@
 package com.server.edge.gallery.customtasks.embeddings
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
 import androidx.compose.foundation.layout.Arrangement
@@ -52,9 +53,7 @@ private data class EmbeddingModelCandidate(
 private fun discoverEmbeddingModelCandidates(directory: File): List<EmbeddingModelCandidate> {
   val modelFiles =
     directory.listFiles { file ->
-      file.isFile &&
-        file.extension.equals("litertlm", ignoreCase = true) &&
-        file.name.contains("embeddinggemma", ignoreCase = true)
+      file.isFile && file.extension.equals("litertlm", ignoreCase = true)
     }.orEmpty().sortedBy { it.name }
 
   return modelFiles.mapNotNull { modelFile ->
@@ -69,10 +68,10 @@ private fun discoverEmbeddingModelCandidates(directory: File): List<EmbeddingMod
           val backends = modelInfo.supportedBackends(Modality.TEXT)
           val socName = modelInfo.socName(Modality.TEXT)
 
-          if (inputLengths.isEmpty() || backends.isEmpty()) {
+          if (inputLengths.isEmpty()) {
             Log.w(
               TAG,
-              "Ignoring ${modelFile.name}: missing embedding input lengths or supported text backends.",
+              "Ignoring ${modelFile.name}: embedding metadata has no supported text input lengths.",
             )
             null
           } else {
@@ -131,9 +130,9 @@ class EmbeddingModelTask @Inject constructor(
     Model(
       name = EmbeddingModelRuntime.MODEL_ID,
       displayName = "EmbeddingGemma 2 740M",
-      info = "On-device text embedding model. Place one or more EmbeddingGemma .litertlm variants in the app's external files directory: $modelDirectory. The app selects a compatible backend from each model's metadata.",
+      info = "On-device text embedding model. Place one or more text-embedding .litertlm files in the app's external files directory: $modelDirectory. The app discovers embedding models from their metadata and selects a compatible backend.",
       localFileRelativeDirPathOverride = ".",
-      downloadFileName = "embeddinggemma-2-740m.litertlm",
+      downloadFileName = "embedding-model.litertlm",
       sizeInBytes = 543522816L,
       showBenchmarkButton = false,
       showRunAgainButton = false,
@@ -169,11 +168,45 @@ class EmbeddingModelTask @Inject constructor(
               "LiteRT-LM files found: ${files.ifEmpty { "none" }}."
           }
 
+          val deviceSoc = Build.SOC_MODEL.orEmpty()
+          val isQualcommDevice =
+            Build.SOC_MANUFACTURER.contains("Qualcomm", ignoreCase = true) ||
+              deviceSoc.startsWith("SM", ignoreCase = true)
+          Log.i(
+            TAG,
+            "Device SoC: manufacturer=${Build.SOC_MANUFACTURER}, model=$deviceSoc; " +
+              "Qualcomm NPU probing=${isQualcommDevice}",
+          )
+
+          // Qualcomm AOT bundles can contain a QNN dispatch context without declaring NPU in
+          // ModelInfo.supportedBackends(). Probe NPU first on the matching SoC, then fall back
+          // to the model's declared CPU/GPU backends.
+          val npuCandidates =
+            candidates.filter { candidate ->
+              val modelSoc = candidate.socName
+              when {
+                !modelSoc.isNullOrBlank() -> modelSoc.equals(deviceSoc, ignoreCase = true)
+                else -> isQualcommDevice || BackendType.NPU in candidate.backends
+              }
+            }.sortedByDescending { candidate ->
+              candidate.socName?.equals(deviceSoc, ignoreCase = true) == true ||
+                candidate.file.name.contains(deviceSoc, ignoreCase = true)
+            }
+
+          val backendAttempts =
+            buildList {
+              npuCandidates.forEach { add(it to BackendType.NPU) }
+              candidates.forEach { candidate ->
+                candidate.backends
+                  .filter { it != BackendType.NPU }
+                  .forEach { backend -> add(candidate to backend) }
+              }
+            }
+
           var loaded = false
           var lastError: Exception? = null
 
-          for (candidate in candidates) {
-            for (backendType in candidate.backends) {
+          for ((candidate, backendType) in backendAttempts) {
               var initializedEngine: EmbeddingEngine? = null
               try {
                 Log.i(
@@ -209,9 +242,6 @@ class EmbeddingModelTask @Inject constructor(
                     "trying the next supported backend or model variant.",
                   e,
                 )
-              }
-            }
-            if (loaded) break
           }
 
           if (!loaded) {
