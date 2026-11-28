@@ -96,6 +96,7 @@ class EmbeddingModelTask @Inject constructor(
                 modelPath = modelFile.absolutePath,
                 backend = Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir),
                 cacheDir = context.cacheDir.absolutePath,
+                maxInputLength = 8192,
               )
             )
           initializedEngine.initialize()
