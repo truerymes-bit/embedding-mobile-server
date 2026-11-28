@@ -242,6 +242,7 @@ class EmbeddingModelTask @Inject constructor(
                     "trying the next supported backend or model variant.",
                   e,
                 )
+              }
           }
 
           if (!loaded) {
