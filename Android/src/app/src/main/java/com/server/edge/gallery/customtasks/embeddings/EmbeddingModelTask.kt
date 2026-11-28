@@ -52,7 +52,9 @@ private data class EmbeddingModelCandidate(
 private fun discoverEmbeddingModelCandidates(directory: File): List<EmbeddingModelCandidate> {
   val modelFiles =
     directory.listFiles { file ->
-      file.isFile && file.extension.equals("litertlm", ignoreCase = true)
+      file.isFile &&
+        file.extension.equals("litertlm", ignoreCase = true) &&
+        file.name.contains("embeddinggemma", ignoreCase = true)
     }.orEmpty().sortedBy { it.name }
 
   return modelFiles.mapNotNull { modelFile ->
@@ -172,22 +174,22 @@ class EmbeddingModelTask @Inject constructor(
 
           for (candidate in candidates) {
             for (backendType in candidate.backends) {
-              val initializedEngine =
-                EmbeddingEngine(
-                  EmbeddingEngineConfig(
-                    modelPath = candidate.file.absolutePath,
-                    backend = createBackend(backendType, context),
-                    cacheDir = context.cacheDir.absolutePath,
-                    maxInputLength = candidate.inputLengths.max(),
-                  )
-                )
-
+              var initializedEngine: EmbeddingEngine? = null
               try {
                 Log.i(
                   TAG,
                   "Initializing ${candidate.file.name} with backend=$backendType, " +
                     "maxInputLength=${candidate.inputLengths.max()}",
                 )
+                initializedEngine =
+                  EmbeddingEngine(
+                    EmbeddingEngineConfig(
+                      modelPath = candidate.file.absolutePath,
+                      backend = createBackend(backendType, context),
+                      cacheDir = context.cacheDir.absolutePath,
+                      maxInputLength = candidate.inputLengths.max(),
+                    )
+                  )
                 initializedEngine.initialize()
 
                 model.instance = initializedEngine
@@ -199,7 +201,7 @@ class EmbeddingModelTask @Inject constructor(
                 loaded = true
                 break
               } catch (e: Exception) {
-                runCatching { initializedEngine.close() }
+                initializedEngine?.let { engine -> runCatching { engine.close() } }
                 lastError = e
                 Log.e(
                   TAG,
