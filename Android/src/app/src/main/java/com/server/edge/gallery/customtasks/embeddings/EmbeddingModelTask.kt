@@ -18,6 +18,8 @@ import androidx.compose.ui.unit.dp
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.EmbeddingEngine
 import com.google.ai.edge.litertlm.EmbeddingEngineConfig
+import com.google.ai.edge.litertlm.ModelInfo
+import com.google.ai.edge.litertlm.Modality
 import com.server.edge.gallery.customtasks.common.CustomTask
 import com.server.edge.gallery.customtasks.common.CustomTaskData
 import com.server.edge.gallery.data.Category
@@ -90,13 +92,30 @@ class EmbeddingModelTask @Inject constructor(
           val modelFile = java.io.File(model.getPath(context))
           check(modelFile.isFile) { "Embedding model file not found: ${modelFile.absolutePath}" }
 
+          val maxInputLength =
+            ModelInfo.from(modelFile.absolutePath).use { modelInfo ->
+              check(modelInfo is ModelInfo.Embedding) {
+                "The selected file is not a LiteRT-LM embedding model."
+              }
+              val supportedLengths = modelInfo.signatureSelection()?.sorted().orEmpty()
+              Log.i(
+                TAG,
+                "Model metadata: supported text input lengths=" + supportedLengths +
+                  ", maximum context=" + modelInfo.maxContextTokens() +
+                  ", text backends=" + modelInfo.supportedBackends(Modality.TEXT) +
+                  ", NPU SoC=" + modelInfo.socName(Modality.TEXT),
+              )
+              supportedLengths.maxOrNull()
+                ?: error("The embedding model does not declare any supported text input lengths.")
+            }
+
           val initializedEngine =
             EmbeddingEngine(
               EmbeddingEngineConfig(
                 modelPath = modelFile.absolutePath,
                 backend = Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir),
                 cacheDir = context.cacheDir.absolutePath,
-                maxInputLength = 8192,
+                maxInputLength = maxInputLength,
               )
             )
           initializedEngine.initialize()
