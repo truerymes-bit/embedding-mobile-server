@@ -60,7 +60,7 @@ private fun discoverEmbeddingModelCandidates(directory: File): List<EmbeddingMod
       ModelInfo.from(modelFile.absolutePath).use { modelInfo ->
         val embeddingInfo = modelInfo as? ModelInfo.Embedding
         if (embeddingInfo == null) {
-          Log.d(TAG, "Ignoring non-embedding LiteRT-LM file: @@{modelFile.absolutePath}")
+          Log.d(TAG, "Ignoring non-embedding LiteRT-LM file: ${modelFile.absolutePath}")
           null
         } else {
           val inputLengths = embeddingInfo.signatureSelection()?.toList()?.sorted().orEmpty()
@@ -70,13 +70,13 @@ private fun discoverEmbeddingModelCandidates(directory: File): List<EmbeddingMod
           if (inputLengths.isEmpty() || backends.isEmpty()) {
             Log.w(
               TAG,
-              "Ignoring @@{modelFile.name}: missing embedding input lengths or supported text backends.",
+              "Ignoring ${modelFile.name}: missing embedding input lengths or supported text backends.",
             )
             null
           } else {
             Log.i(
               TAG,
-              "Found embedding model @@{modelFile.absolutePath}: input lengths=$inputLengths, " +
+              "Found embedding model ${modelFile.absolutePath}: input lengths=$inputLengths, " +
                 "text backends=$backends, NPU SoC=$socName",
             )
             EmbeddingModelCandidate(
@@ -89,7 +89,7 @@ private fun discoverEmbeddingModelCandidates(directory: File): List<EmbeddingMod
         }
       }
     } catch (e: Exception) {
-      Log.w(TAG, "Unable to read LiteRT-LM metadata from @@{modelFile.absolutePath}", e)
+      Log.w(TAG, "Unable to read LiteRT-LM metadata from ${modelFile.absolutePath}", e)
       null
     }
   }.sortedBy { candidate ->
