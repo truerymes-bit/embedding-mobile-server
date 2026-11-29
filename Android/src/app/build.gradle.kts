@@ -113,7 +113,7 @@ dependencies {
   // LiteRT-LM 0.19.1 requires the QueryInterface dispatch ABI (provided by 2.4.0).
   implementation("com.google.ai.edge.litert:litert-npu-runtime-qualcomm:2.4.0")
   // Qualcomm QAIRT 2.50 runtime includes the SM8750 / HTP v79 libraries.
-  implementation("com.qualcomm.qti:qnn-runtime:2.50.0")
+  implementation("com.qualcomm.qti:qnn-runtime:2.52.0")
   implementation(libs.commonmark)
   implementation(libs.richtext)
   implementation(libs.tflite)
